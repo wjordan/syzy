@@ -3,6 +3,9 @@ package publisher_test
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -28,11 +31,138 @@ func exists(t *testing.T, be objectstore.Bucket, key string) bool {
 // putBaseline writes a placeholder baseline object at <stream>0009/<txid>-<txid>.
 func putBaseline(t *testing.T, be objectstore.Bucket, stream string, txid uint64) string {
 	t.Helper()
-	key := objstore.LTXKey(stream, objstore.BaselineLevel, txid, txid)
-	if _, err := be.Put(context.Background(), key, strings.NewReader("x"), 1, nil); err != nil {
+	return putLTX(t, be, stream, objstore.BaselineLevel, txid, txid)
+}
+
+func putLTX(t *testing.T, be objectstore.Bucket, stream string, level int, minTXID, maxTXID uint64) string {
+	t.Helper()
+	return putObject(t, be, objstore.LTXKey(stream, level, minTXID, maxTXID), "x")
+}
+
+func putObject(t *testing.T, be objectstore.Bucket, key, body string) string {
+	t.Helper()
+	if _, err := be.Put(context.Background(), key, strings.NewReader(body), int64(len(body)), nil); err != nil {
 		t.Fatalf("put %s: %v", key, err)
 	}
 	return key
+}
+
+// age backdates key's LastModified in an FS bucket rooted at root.
+func age(t *testing.T, root, key string, d time.Duration) {
+	t.Helper()
+	when := time.Now().Add(-d)
+	if err := os.Chtimes(filepath.Join(root, filepath.FromSlash(key)), when, when); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func sweep(t *testing.T, be objectstore.Bucket) {
+	t.Helper()
+	if _, err := (&publisher.Retention{Backend: be, Grace: 24 * time.Hour}).Sweep(context.Background()); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+}
+
+func wantKept(t *testing.T, be objectstore.Bucket, keep bool, keys ...string) {
+	t.Helper()
+	for _, k := range keys {
+		if got := exists(t, be, k); got != keep {
+			t.Errorf("%s exists = %t, want %t", k, got, keep)
+		}
+	}
+}
+
+// TestSweepKeepsReplacedBaselineForGrace: a replaced baseline and the
+// change files after it stay until its replacement is Grace old, whatever
+// HEAD's build time says, so frequent rebaselines still get reclaimed.
+func TestSweepKeepsReplacedBaselineForGrace(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	be, _ := objectstore.OpenFS(root)
+	old := putBaseline(t, be, objstore.DBPrefix, 100)
+	l1 := putLTX(t, be, objstore.DBPrefix, objstore.L1Level, 101, 150)
+	age(t, root, old, 48*time.Hour)
+	age(t, root, l1, 48*time.Hour)
+	cur := putBaseline(t, be, objstore.DBPrefix, 200)
+	writeHEAD(t, be, 200, 200)
+
+	sweep(t, be)
+	wantKept(t, be, true, old, l1, cur)
+
+	age(t, root, cur, 25*time.Hour)
+	sweep(t, be)
+	wantKept(t, be, false, old, l1)
+	wantKept(t, be, true, cur)
+
+	// Rebaselined every 12h: only copies replaced more than Grace ago go.
+	root = t.TempDir()
+	be, _ = objectstore.OpenFS(root)
+	var keys []string
+	for i, ago := range []time.Duration{60 * time.Hour, 36 * time.Hour, 12 * time.Hour, time.Minute} {
+		keys = append(keys, putBaseline(t, be, objstore.DBPrefix, uint64(i+1)*100))
+		age(t, root, keys[i], ago)
+	}
+	writeHEAD(t, be, 400, 400)
+	sweep(t, be)
+	wantKept(t, be, false, keys[0])
+	wantKept(t, be, true, keys[1:]...)
+}
+
+// TestSweepIgnoresUnpromotedBaseline: a baseline above HEAD's, however old,
+// never anchors a deletion.
+func TestSweepIgnoresUnpromotedBaseline(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	be, _ := objectstore.OpenFS(root)
+	keys := []string{
+		putBaseline(t, be, objstore.DBPrefix, 100),
+		putLTX(t, be, objstore.DBPrefix, objstore.L1Level, 101, 200),
+		putLTX(t, be, objstore.DBPrefix, objstore.L0Level, 201, 201),
+		putBaseline(t, be, objstore.DBPrefix, 400),
+	}
+	for _, k := range keys {
+		age(t, root, k, 48*time.Hour)
+	}
+	writeHEAD(t, be, 100, 100)
+	sweep(t, be)
+	wantKept(t, be, true, keys...)
+}
+
+// failingGet fails every read of key.
+type failingGet struct {
+	objectstore.Bucket
+	key string
+}
+
+func (b failingGet) Get(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	if key == b.key {
+		return nil, "", errors.New("injected read failure")
+	}
+	return b.Bucket.Get(ctx, key)
+}
+
+// TestSweepKeepLists: an unreadable list stops every deletion; a list not
+// rewritten for 30 days is ignored and removed.
+func TestSweepKeepLists(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	be, _ := objectstore.OpenFS(root)
+	old := putBaseline(t, be, objstore.DBPrefix, 100)
+	cur := putBaseline(t, be, objstore.DBPrefix, 200)
+	age(t, root, old, 48*time.Hour)
+	age(t, root, cur, 48*time.Hour)
+	writeHEAD(t, be, 200, 200)
+	list := putObject(t, be, objstore.KeepPrefix+"copy", old+"\n")
+
+	if _, err := (&publisher.Retention{Backend: failingGet{be, list}, Grace: 24 * time.Hour}).Sweep(context.Background()); err == nil {
+		t.Error("Sweep with an unreadable list succeeded, want error")
+	}
+	wantKept(t, be, true, old, list)
+
+	age(t, root, list, 31*24*time.Hour)
+	sweep(t, be)
+	wantKept(t, be, false, old, list)
+	wantKept(t, be, true, cur)
 }
 
 // writeHEAD stamps a HEAD whose db/meta baselines sit at the given TXIDs.

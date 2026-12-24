@@ -596,18 +596,17 @@ func TestRetention_DeletesL0CoveredByAdjacentL1Ranges(t *testing.T) {
 
 func TestRetention_DeletesBaselineCoveredL0AfterGrace(t *testing.T) {
 	t.Parallel()
-	be, _ := objectstore.OpenFS(t.TempDir())
+	root := t.TempDir()
+	be, _ := objectstore.OpenFS(root)
 	ctx := context.Background()
 	if _, err := objstore.CASHead(ctx, be, &objstore.HEAD{
 		Version:   objstore.HEADVersion,
 		ClusterID: "cafe",
-		Baseline: &objstore.Baseline{
-			TXID:      10,
-			BuiltAtUS: time.Now().Add(-time.Hour).UnixMicro(),
-		},
+		Baseline:  &objstore.Baseline{TXID: 10},
 	}, objectstore.IfAbsent()); err != nil {
 		t.Fatalf("seed HEAD: %v", err)
 	}
+	age(t, root, putBaseline(t, be, objstore.DBPrefix, 10), time.Hour)
 	for _, txid := range []uint64{1, 11} {
 		if _, err := objstore.PublishLTX(ctx, be, objstore.DBPrefix, objstore.L0Level, txid, txid, makeTinyLTX(t, txid, byte(txid))); err != nil {
 			t.Fatalf("publish %d: %v", txid, err)
@@ -637,13 +636,11 @@ func TestRetention_KeepsBaselineCoveredL0UntilGrace(t *testing.T) {
 	if _, err := objstore.CASHead(ctx, be, &objstore.HEAD{
 		Version:   objstore.HEADVersion,
 		ClusterID: "cafe",
-		Baseline: &objstore.Baseline{
-			TXID:      10,
-			BuiltAtUS: time.Now().UnixMicro(),
-		},
+		Baseline:  &objstore.Baseline{TXID: 10},
 	}, objectstore.IfAbsent()); err != nil {
 		t.Fatalf("seed HEAD: %v", err)
 	}
+	putBaseline(t, be, objstore.DBPrefix, 10)
 	if _, err := objstore.PublishLTX(ctx, be, objstore.DBPrefix, objstore.L0Level, 1, 1, makeTinyLTX(t, 1, 0x01)); err != nil {
 		t.Fatalf("publish: %v", err)
 	}

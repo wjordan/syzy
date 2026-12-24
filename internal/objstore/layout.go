@@ -10,6 +10,7 @@
 //	metadata/<level-4hex>/<min_txid>-<max_txid>.ltx       # immutable
 //	origins/<origin-hex>/epoch-<lo_seq>-<hi_seq>.zst      # immutable
 //	events/<schema_seq>.bin                               # immutable (schemalog)
+//	keep/<copy-id>                                        # mutable, one per lazy copy
 //
 // # Streams
 //
@@ -107,6 +108,10 @@ const (
 	// EventsPrefix is where the schemalog package writes DDL events.
 	// Owned by schemalog/s3.go; named here so Classify can label it.
 	EventsPrefix = "events/"
+
+	// KeepPrefix holds one list per lazily restored copy, naming the
+	// objects under this prefix that its unfetched pages still need.
+	KeepPrefix = "keep/"
 )
 
 // LTXKey returns the object key for an LTX file at the given stream

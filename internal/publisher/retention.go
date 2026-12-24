@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,13 +20,15 @@ import (
 // objects a sweep can reclaim takes hours; fanning out cuts that to minutes.
 const deleteConcurrency = 32
 
-// deleteKeys removes keys with bounded concurrency, counting ErrNotFound as a
+// remove deletes the keys not named in kept, or only counts them in a dry run.
+// Deletes run with bounded concurrency, and ErrNotFound counts as a
 // successful delete (idempotent — a concurrent sweep may have removed it).
 // Returns the number deleted and the first error; on error it stops launching
 // new deletes and waits for in-flight ones to finish.
-func deleteKeys(ctx context.Context, be objectstore.Bucket, keys []string) (int, error) {
-	if len(keys) == 0 {
-		return 0, nil
+func (r *Retention) remove(ctx context.Context, keys []string, kept map[string]bool) (int, error) {
+	keys = slices.DeleteFunc(keys, func(k string) bool { return kept[k] })
+	if r.DryRun || len(keys) == 0 {
+		return len(keys), nil
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -43,7 +48,7 @@ func deleteKeys(ctx context.Context, be objectstore.Bucket, keys []string) (int,
 		go func(k string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if err := be.Delete(ctx, k); err != nil && !errors.Is(err, objectstore.ErrNotFound) {
+			if err := r.Backend.Delete(ctx, k); err != nil && !errors.Is(err, objectstore.ErrNotFound) {
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = fmt.Errorf("delete %s: %w", k, err)
@@ -59,24 +64,20 @@ func deleteKeys(ctx context.Context, be objectstore.Bucket, keys []string) (int,
 	return int(deleted.Load()), firstErr
 }
 
-// Retention deletes superseded objects from the bucket. Per-stream
-// rules — applied independently to db/ (app.db) and metadata/
-// (metadata.db) using each stream's own baseline TXID:
+// Retention deletes superseded objects from the bucket. Per stream (db/
+// and metadata/), the anchor is the newest baseline at or below HEAD's
+// whose object is older than Grace:
 //
-//  1. L0 files at <stream>0000/ are eligible when an L1 file at
-//     <stream>0001/ covers their TXID range AND the L1 has been in
-//     the bucket longer than Grace, or when the active baseline covers
-//     them AND that baseline has aged past Grace.
-//  2. L1 files at <stream>0001/ are eligible when their max TXID is
-//     at/below the latest baseline's TXID AND that baseline has aged
-//     past Grace.
-//  3. Baseline files at <stream>0009/ are eligible when their TXID is
-//     strictly below the active (HEAD) baseline's TXID AND aged past
-//     Grace. HEAD references only the current baseline, so every prior
-//     rebaseline is otherwise orphaned forever.
+//  1. L0 files are eligible when an L1 file older than Grace covers
+//     their TXID range, or when their max TXID is at/below the anchor.
+//  2. L1 files are eligible when their max TXID is at/below the anchor.
+//  3. Baselines are eligible when their TXID is below the anchor.
 //
-// Grace lets in-flight readers (a Litestream-follower mid-stream, a
-// syzy restore that just LISTed) finish before the file vanishes.
+// Timing from the anchor's own upload, not HEAD's, keeps a replaced
+// baseline and its chain for Grace after its replacement was written, so
+// in-flight readers (a Litestream-follower mid-stream, a restore that
+// just LISTed) finish, while a database rebaselined more often than
+// Grace is still reclaimed. Keys named on a keep list are never deleted.
 type Retention struct {
 	Backend objectstore.Bucket
 	Grace   time.Duration
@@ -103,12 +104,15 @@ func (r *Retention) Sweep(ctx context.Context) (Result, error) {
 	if err != nil && !errors.Is(err, objstore.ErrNoHEAD) {
 		return Result{}, err
 	}
+	kept, err := r.keptKeys(ctx, now)
+	if err != nil {
+		return Result{}, err
+	}
 
 	res := Result{}
 
 	// LTX-stream rules come from HEAD.
 	if head != nil {
-		// Rules 1+2 per stream.
 		for _, sweep := range []struct {
 			prefix   string
 			baseline *objstore.Baseline
@@ -116,7 +120,7 @@ func (r *Retention) Sweep(ctx context.Context) (Result, error) {
 			{objstore.DBPrefix, head.Baseline},
 			{objstore.MetadataPrefix, head.MetaBaseline},
 		} {
-			l0, l1, bl, err := r.streamSweep(ctx, sweep.prefix, sweep.baseline, cutoff)
+			l0, l1, bl, err := r.streamSweep(ctx, sweep.prefix, baselineOrZero(sweep.baseline), cutoff, kept)
 			if err != nil {
 				return res, err
 			}
@@ -136,20 +140,61 @@ func baselineOrZero(b *objstore.Baseline) uint64 {
 	return b.TXID
 }
 
-func baselineReady(b *objstore.Baseline, cutoff time.Time) (txid uint64, ready bool) {
-	if b == nil || b.TXID == 0 {
-		return 0, false
+// keepListTTL bounds how long a list that nobody rewrites pins objects.
+const keepListTTL = 30 * 24 * time.Hour
+
+// keptKeys returns every key named on a live keep list and deletes lists
+// older than keepListTTL. A failure to list or read any list fails the
+// sweep before it deletes anything.
+func (r *Retention) keptKeys(ctx context.Context, now time.Time) (map[string]bool, error) {
+	kept := map[string]bool{}
+	var expired []string
+	for startAfter := ""; ; {
+		page, err := r.Backend.List(ctx, objstore.KeepPrefix, startAfter)
+		if err != nil {
+			return nil, fmt.Errorf("list %s: %w", objstore.KeepPrefix, err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		for _, o := range page {
+			if now.Sub(o.LastModified) > keepListTTL {
+				expired = append(expired, o.Key)
+				continue
+			}
+			rc, _, err := r.Backend.Get(ctx, o.Key)
+			if err != nil {
+				return nil, fmt.Errorf("get %s: %w", o.Key, err)
+			}
+			body, err := io.ReadAll(rc)
+			_ = rc.Close()
+			if err != nil {
+				return nil, fmt.Errorf("read %s: %w", o.Key, err)
+			}
+			for _, k := range strings.Fields(string(body)) {
+				kept[k] = true
+			}
+		}
+		startAfter = page[len(page)-1].Key
 	}
-	if b.BuiltAtUS == 0 {
-		return b.TXID, true
+	if _, err := r.remove(ctx, expired, nil); err != nil {
+		return nil, err
 	}
-	return b.TXID, !time.UnixMicro(b.BuiltAtUS).After(cutoff)
+	return kept, nil
 }
 
-// streamSweep runs L0-covered-by-L1 + L1-below-baseline rules for
-// one stream prefix.
-func (r *Retention) streamSweep(ctx context.Context, streamPrefix string, baseline *objstore.Baseline, cutoff time.Time) (l0Deleted, l1Deleted, baselineDeleted int, err error) {
-	baselineTXID, baselineAged := baselineReady(baseline, cutoff)
+// streamSweep applies the per-stream rules for one stream prefix.
+func (r *Retention) streamSweep(ctx context.Context, streamPrefix string, headTXID uint64, cutoff time.Time, kept map[string]bool) (l0Deleted, l1Deleted, baselineDeleted int, err error) {
+	baselines, err := objstore.ListLTX(ctx, r.Backend, streamPrefix, objstore.BaselineLevel)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	var anchor uint64
+	for _, f := range baselines {
+		if f.MaxTXID <= headTXID && f.MaxTXID > anchor && !f.Modified.After(cutoff) {
+			anchor = f.MaxTXID
+		}
+	}
 
 	l1, err := objstore.ListLTX(ctx, r.Backend, streamPrefix, objstore.L1Level)
 	if err != nil {
@@ -167,59 +212,34 @@ func (r *Retention) streamSweep(ctx context.Context, streamPrefix string, baseli
 
 	var l0Keys []string
 	for _, f := range l0 {
-		deleteL0 := baselineAged && f.MaxTXID <= baselineTXID
-		if !deleteL0 {
-			deleteL0 = agedL1Coverage.Covers(f.MinTXID, f.MaxTXID)
-		}
-		if deleteL0 {
+		if f.MaxTXID <= anchor || agedL1Coverage.Covers(f.MinTXID, f.MaxTXID) {
 			l0Keys = append(l0Keys, f.Key)
 		}
 	}
-	if r.DryRun {
-		l0Deleted = len(l0Keys)
-	} else if l0Deleted, err = deleteKeys(ctx, r.Backend, l0Keys); err != nil {
+	if l0Deleted, err = r.remove(ctx, l0Keys, kept); err != nil {
 		return l0Deleted, 0, 0, err
 	}
 
 	var l1Keys []string
 	for _, f := range l1 {
-		if baselineAged && f.MaxTXID <= baselineTXID {
+		if f.MaxTXID <= anchor {
 			l1Keys = append(l1Keys, f.Key)
 		}
 	}
-	if r.DryRun {
-		l1Deleted = len(l1Keys)
-	} else if l1Deleted, err = deleteKeys(ctx, r.Backend, l1Keys); err != nil {
+	if l1Deleted, err = r.remove(ctx, l1Keys, kept); err != nil {
 		return l0Deleted, l1Deleted, 0, err
 	}
 
-	// Rule 3: superseded baselines. Each rebaseline writes a new <stream>0009/
-	// object; HEAD references only the current one, so every prior baseline is
-	// orphaned forever — no other rule covers the baseline level (observed: tens
-	// of thousands of stale baselines, multi-GiB). Delete those strictly below
-	// the active baseline TXID and aged past grace. (== keeps the active
-	// baseline; > keeps a newer one written but not yet promoted into HEAD; grace
-	// lets an in-flight restore that already LISTed finish before bytes vanish.)
-	if baselineTXID > 0 {
-		baselines, lerr := objstore.ListLTX(ctx, r.Backend, streamPrefix, objstore.BaselineLevel)
-		if lerr != nil {
-			return l0Deleted, l1Deleted, 0, lerr
-		}
-		var blKeys []string
-		for _, f := range baselines {
-			if f.MaxTXID >= baselineTXID || f.Modified.After(cutoff) {
-				continue
-			}
+	// HEAD references only the current baseline, so no other rule reclaims
+	// the baseline level.
+	var blKeys []string
+	for _, f := range baselines {
+		if f.MaxTXID < anchor {
 			blKeys = append(blKeys, f.Key)
 		}
-		if r.DryRun {
-			baselineDeleted = len(blKeys)
-		} else if baselineDeleted, err = deleteKeys(ctx, r.Backend, blKeys); err != nil {
-			return l0Deleted, l1Deleted, baselineDeleted, err
-		}
 	}
-
-	return l0Deleted, l1Deleted, baselineDeleted, nil
+	baselineDeleted, err = r.remove(ctx, blKeys, kept)
+	return l0Deleted, l1Deleted, baselineDeleted, err
 }
 
 // retentionSweepInterval picks how often the retention loop runs:
