@@ -128,6 +128,30 @@ func TestSweepIgnoresUnpromotedBaseline(t *testing.T) {
 	wantKept(t, be, true, keys...)
 }
 
+// TestSweepKeepsL0AboveBaselineUnderCrossingL1: an L1 merged while a new
+// baseline was uploading can start below it. Restore lists only files that
+// start after the baseline, so it still needs the L0s above it.
+func TestSweepKeepsL0AboveBaselineUnderCrossingL1(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	be, _ := objectstore.OpenFS(root)
+	cur := putBaseline(t, be, objstore.DBPrefix, 200)
+	crossing := putLTX(t, be, objstore.DBPrefix, objstore.L1Level, 101, 260)
+	above := putLTX(t, be, objstore.DBPrefix, objstore.L0Level, 201, 260)
+	for _, k := range []string{cur, crossing, above} {
+		age(t, root, k, 48*time.Hour)
+	}
+	writeHEAD(t, be, 200, 200)
+	sweep(t, be)
+	wantKept(t, be, true, cur, crossing, above)
+
+	// A restore that began before HEAD moved on still needs it.
+	next := putBaseline(t, be, objstore.DBPrefix, 300)
+	writeHEAD(t, be, 300, 300)
+	sweep(t, be)
+	wantKept(t, be, true, cur, above, next)
+}
+
 // failingGet fails every read of key.
 type failingGet struct {
 	objectstore.Bucket

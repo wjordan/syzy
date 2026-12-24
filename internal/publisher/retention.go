@@ -202,7 +202,12 @@ func (r *Retention) streamSweep(ctx context.Context, streamPrefix string, headTX
 	}
 	sortLTXFiles(l1)
 	agedL1Coverage := newLTXCoverage(l1, func(f objstore.LTXFile) bool {
-		return !f.Modified.After(cutoff)
+		// Restore skips an L1 that starts at or below its baseline, so one
+		// crossing a baseline does not replace the L0s above it.
+		crosses := slices.ContainsFunc(baselines, func(b objstore.LTXFile) bool {
+			return f.MinTXID <= b.MaxTXID && b.MaxTXID < f.MaxTXID
+		})
+		return !crosses && !f.Modified.After(cutoff)
 	})
 
 	l0, err := objstore.ListLTX(ctx, r.Backend, streamPrefix, objstore.L0Level)
