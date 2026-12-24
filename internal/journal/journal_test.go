@@ -488,6 +488,76 @@ func TestRecoveryAfterCleanClose(t *testing.T) {
 	}
 }
 
+func TestShortAppendsAfterUnpublishedTail(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	j, err := Open(dir, testSegmentSize, SyncOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model exit after copying a large payload but before publishing it.
+	// Its contents look like nonzero kind words at future record boundaries.
+	const size = 4096
+	tail := j.active.Load().data[fileHeaderSize:]
+	binary.LittleEndian.PutUint32(tail[8:], size)
+	for i := recordHeaderLen; i < recordHeaderLen+size; i += recordAlign {
+		tail[i] = byte(KindLocalDML)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	writer, err := Open(dir, testSegmentSize, SyncOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	reader, err := Open(dir, 0, SyncOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	it := reader.Iterate(0)
+	for _, n := range []int{206, 243, 17} {
+		payload := bytes.Repeat([]byte{42}, n)
+		if _, _, err := writer.Append(KindLocalDML, 1, 2, payload); err != nil {
+			t.Fatal(err)
+		}
+		rec, _, err := it.Next()
+		if err != nil || !bytes.Equal(rec.Payload, payload) {
+			t.Fatalf("read %d bytes: %v", n, err)
+		}
+		if _, _, err := it.Next(); !errors.Is(err, ErrPending) {
+			t.Errorf("reader at %d: got %v, want pending", it.Offset(), err)
+		}
+	}
+}
+
+// Leftover payload can also look like a record longer than the segment.
+func TestOpenClearsOverlongTail(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	j, err := Open(dir, testSegmentSize, SyncOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail := j.active.Load().data[fileHeaderSize:]
+	for i := range 64 {
+		tail[i] = 0xff
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j, err = Open(dir, testSegmentSize, SyncOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if _, _, err := j.Iterate(0).Next(); !errors.Is(err, ErrPending) {
+		t.Fatalf("got %v, want pending", err)
+	}
+}
+
 // TestRecoveryFromTornTail simulates a process crash mid-record-write.
 // We produce a clean journal, then corrupt the last record's CRC, then
 // reopen and verify recovery stops at the last fully valid record.

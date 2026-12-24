@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -413,6 +414,7 @@ func New(app *sqlitebridge.Conn, sc *metadata.Store, cat *catalog.Catalog, cfg C
 		go func() {
 			if err := p.drainer.Run(dCtx); err != nil {
 				p.drainErr.Store(&err)
+				slog.Error("producer: drainer stopped, writes are not replicating", "error", err)
 			}
 			close(p.drainDone)
 		}()

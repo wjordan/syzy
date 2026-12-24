@@ -2,6 +2,7 @@ package syncer
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -268,6 +269,14 @@ func (s *MetaSink) buildRecordEvidence(touchBuf []byte, epoch uint64) error {
 		}
 	}
 
+	// Read keys and blobs from one snapshot, so a row cannot vanish between them.
+	if s.blobRead != nil && len(blobSlots)+len(intentSlots) > 0 {
+		if err := s.blobRead.Exec("SAVEPOINT blob_evidence"); err != nil {
+			return err
+		}
+		defer s.blobRead.Exec("RELEASE blob_evidence")
+	}
+
 	// blob_patch evidence: drop entries whose row was also touched by
 	// full DML in the same txn (the DML record carries the post-write
 	// state). For surviving entries, read NEW bytes via s.blobRead and
@@ -336,6 +345,11 @@ func (s *MetaSink) evidenceForBlobIntent(e *blobIntentEntry) (*recordEvidence, e
 		return nil, nil
 	}
 	pk, err := readRowPK(s.blobRead, e.tab, e.rowid)
+	if errors.Is(err, errRowGone) {
+		// A later transaction deleted the row. Its own record carries the
+		// delete, so there is nothing left to patch.
+		return nil, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("read PK: %w", err)
 	}
@@ -397,6 +411,8 @@ func coalesceIntentRanges(in []intentRange) []intentRange {
 	return out
 }
 
+var errRowGone = errors.New("row no longer exists")
+
 // readRowPK queries (pk_cols...) from tab WHERE rowid = ? and encodes
 // the result into a canonical PKBlob.
 func readRowPK(c *sqlitebridge.Conn, tab *catalog.Table, rowid int64) (crdt.PKBlob, error) {
@@ -422,7 +438,7 @@ func readRowPK(c *sqlitebridge.Conn, tab *catalog.Table, rowid int64) (crdt.PKBl
 		return nil, err
 	}
 	if !hasRow {
-		return nil, fmt.Errorf("rowid %d not in table %q", rowid, tab.Name)
+		return nil, errRowGone
 	}
 	cols := make([]crdt.ColValue, len(tab.Columns))
 	for i, c := range tab.Columns {
@@ -476,6 +492,13 @@ func stmtColumnValue(stmt *sqlitebridge.Stmt, col int, id crdt.ColumnID) crdt.Co
 // minimal sequence of contiguous ranges. Returns nil when the diff is
 // empty (no-op blob_write — bytes equal).
 func (s *MetaSink) evidenceForBlobWrite(e *blobWriteEntry) (*recordEvidence, error) {
+	pk, err := readRowPK(s.blobRead, e.tab, e.rowid)
+	if errors.Is(err, errRowGone) || err == nil && !bytes.Equal(pk, e.pkBytes) {
+		return nil, nil // deleted since, or the rowid now belongs to another row
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read PK: %w", err)
+	}
 	col := e.tab.Columns[e.col]
 	bh, err := s.blobRead.OpenBlob("main", e.tab.Name, col.Name, e.rowid, false)
 	if err != nil {

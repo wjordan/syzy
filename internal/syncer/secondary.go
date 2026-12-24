@@ -3,6 +3,7 @@ package syncer
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sync/atomic"
 	"time"
 
@@ -117,6 +118,8 @@ func (s *SecondaryDrainer) Start(parent context.Context) {
 	go func() {
 		if err := s.Drainer.Run(ctx); err != nil {
 			s.drainErr.Store(&err)
+			slog.Error("syncer: secondary drainer stopped, writes are not replicating",
+				"origin", fmt.Sprintf("%016x", uint64(s.Origin)), "error", err)
 		}
 		close(s.done)
 	}()

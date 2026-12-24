@@ -190,7 +190,7 @@ func parseRecordAt(data []byte, off, limit uint64) (rec Record, end uint64, err 
 	}
 	end = off + uint64(recordTotalLen(rh.PayloadLen))
 	if end > limit {
-		return Record{}, off, errEndOfData
+		return Record{}, off, errInvalidRecord // writers never publish past the end
 	}
 	hdrEnd := off + recordHeaderLen
 	payloadEnd := hdrEnd + uint64(rh.PayloadLen)
@@ -258,14 +258,17 @@ func (s *segment) append(kind Kind, flags uint16, seq, hlc, origin uint64, schem
 	copy(s.data[hdrEnd:payloadEnd], payload)
 	crc := recordCRC(hdr, payload)
 	binary.LittleEndian.PutUint32(s.data[payloadEnd:payloadEnd+crcLen], crc)
-	clear(s.data[payloadEnd+crcLen : off+uint64(total)])
+	// A writer that died before publishing can leave its payload past this
+	// record. Zero the next publish word so readers do not take it for a record.
+	end := off + uint64(total)
+	clear(s.data[payloadEnd+crcLen : min(end+4, uint64(s.segmentSize))])
 
 	kindAddr := (*uint32)(unsafe.Pointer(&s.data[off]))
 	atomic.StoreUint32(kindAddr, uint32(kind))
 	if wakeFn != nil {
 		wakeFn(kindAddr)
 	}
-	s.head.Store(off + uint64(total))
+	s.head.Store(end)
 	if kind == KindSeal {
 		s.sealed.Store(true)
 	}

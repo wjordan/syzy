@@ -167,8 +167,8 @@ func (d *Drainer) Run(ctx context.Context) error {
 			return err
 		}
 		if len(batch) == 0 {
-			if err := d.waitForAppend(ctx); err != nil {
-				return nil
+			if err := d.waitForAppend(ctx); err != nil && ctx.Err() == nil {
+				return err
 			}
 			continue
 		}
