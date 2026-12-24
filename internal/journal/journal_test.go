@@ -1017,3 +1017,54 @@ func equalSegs(a, b []uint32) bool {
 	}
 	return true
 }
+
+// A writer can die after creating the next segment but before sealing the
+// old one. Readers must still see everything as drained, and a writer must be
+// able to finish the rotation, even for a record the next segment can't hold.
+func TestUnfinishedRotation(t *testing.T) {
+	t.Parallel()
+	for _, size := range []uint32{testSegmentSize / 2, 2 * testSegmentSize} {
+		dir := t.TempDir()
+		writer, err := Open(dir, testSegmentSize, SyncOff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writer.Close()
+		first := make([]byte, testSegmentSize/2)
+		if _, _, err := writer.Append(KindLocalDML, 1, 2, first); err != nil {
+			t.Fatal(err)
+		}
+		next, _, _, err := openSegment(segmentPath(dir, 1), 1, testSegmentSize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer next.close()
+
+		reader, err := Open(dir, 0, SyncOff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		it := reader.Iterate(0)
+		if _, _, err := it.Next(); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := it.Next(); !errors.Is(err, ErrPending) {
+			t.Fatalf("got %v, want pending", err)
+		}
+		reader.Refresh()
+		if reader.Head() != it.Offset() {
+			t.Fatalf("head %d, drained %d", reader.Head(), it.Offset())
+		}
+
+		if _, _, err := writer.Append(KindLocalDML, 1, 2, make([]byte, size)); err != nil {
+			t.Fatal(err)
+		}
+		if rec, _, err := it.Next(); err != nil || len(rec.Payload) != int(size) {
+			t.Fatalf("got %d bytes, %v; want %d", len(rec.Payload), err, size)
+		}
+		if reader.Head() != it.Offset() {
+			t.Fatalf("after rotation: head %d, drained %d", reader.Head(), it.Offset())
+		}
+	}
+}

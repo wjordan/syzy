@@ -243,7 +243,7 @@ func Open(dir string, segmentSize uint32, mode SyncMode) (*Journal, error) {
 			maxSeq = lastSeq
 		}
 	}
-	last := j.segments[len(j.segments)-1]
+	last := j.tail()
 	if j.segmentSize == 0 {
 		// Read-only handles may pass 0 when opening an existing journal.
 		// If they are ever used to append, continue with the active
@@ -263,6 +263,18 @@ func Open(dir string, segmentSize uint32, mode SyncMode) (*Journal, error) {
 	j.active.Store(last)
 	j.nextSeq.Store(maxSeq + 1)
 	return j, nil
+}
+
+// tail returns the segment that appends go to. Rotation creates the next
+// segment before sealing the old one, and a writer can die in between, so an
+// empty segment after an unsealed one does not count yet.
+func (j *Journal) tail() *segment {
+	n := len(j.segments)
+	last := j.segments[n-1]
+	if n > 1 && last.head.Load() == fileHeaderSize && !j.segments[n-2].sealed.Load() {
+		return j.segments[n-2]
+	}
+	return last
 }
 
 func segmentPath(dir string, num uint32) string {
@@ -442,7 +454,7 @@ func (j *Journal) Refresh() int {
 		}
 	}
 	if len(j.segments) > 0 {
-		j.active.Store(j.segments[len(j.segments)-1])
+		j.active.Store(j.tail())
 	}
 	return added
 }
@@ -570,10 +582,8 @@ func (j *Journal) rotate(expected *segment, minSize uint32) error {
 	if err != nil {
 		return fmt.Errorf("journal: rotate: %w", err)
 	}
-	if s.segmentSize < newSize {
-		_ = s.close()
-		return fmt.Errorf("journal: rotate: segment %d size %d smaller than required %d", newNum, s.segmentSize, newSize)
-	}
+	// A segment left by an unfinished rotation may be smaller than newSize;
+	// the append loop then rotates again.
 	if existing := j.findSegment(newNum); existing != nil {
 		_ = s.close()
 		s = existing
@@ -600,27 +610,25 @@ func (j *Journal) rotate(expected *segment, minSize uint32) error {
 }
 
 func (j *Journal) openExistingSegmentLocked(num uint32) (*segment, error) {
-	if s := j.findSegment(num); s != nil {
-		return s, nil
-	}
-	s, lastSeq, _, err := openExistingSegment(segmentPath(j.dir, num), num)
-	if err != nil {
-		return nil, err
-	}
-	i := sort.Search(len(j.segments), func(i int) bool { return j.segments[i].num >= num })
-	if i < len(j.segments) && j.segments[i].num == num {
-		_ = s.close()
-		return j.segments[i], nil
-	}
-	j.segments = slices.Insert(j.segments, i, s)
-	if cur := j.active.Load(); cur == nil || s.num > cur.num {
-		j.active.Store(s)
-	}
-	for {
-		cur := j.nextSeq.Load()
-		if lastSeq < cur || j.nextSeq.CompareAndSwap(cur, lastSeq+1) {
-			break
+	s := j.findSegment(num)
+	if s == nil {
+		var lastSeq uint64
+		var err error
+		s, lastSeq, _, err = openExistingSegment(segmentPath(j.dir, num), num)
+		if err != nil {
+			return nil, err
 		}
+		i := sort.Search(len(j.segments), func(i int) bool { return j.segments[i].num >= num })
+		j.segments = slices.Insert(j.segments, i, s)
+		for {
+			cur := j.nextSeq.Load()
+			if lastSeq < cur || j.nextSeq.CompareAndSwap(cur, lastSeq+1) {
+				break
+			}
+		}
+	}
+	if cur := j.active.Load(); cur == nil || num > cur.num {
+		j.active.Store(s)
 	}
 	return s, nil
 }
