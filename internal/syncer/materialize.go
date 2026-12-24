@@ -95,6 +95,15 @@ type dedupSlot struct {
 // On return, s.evidence contains the new entries (zero or more).
 // Caller can compare the pre/post length to detect "nothing replicated."
 func (s *MetaSink) buildRecordEvidence(touchBuf []byte, epoch uint64) error {
+	// Decoding under an older catalog would skip a new table's rows and a
+	// new column's values. The writer commits its DDL before the record.
+	if s.refreshCatalog != nil && epoch > s.cat.SchemaSeq()+1 {
+		if err := s.refreshCatalog(); epoch > s.cat.SchemaSeq()+1 {
+			// Keep draining: stopping would strand every later write too.
+			syzylog.Printf("syncer: ERROR: record needs schema_seq %d but the catalog is at %d; new tables or columns may not replicate (refresh: %v)",
+				epoch-1, s.cat.SchemaSeq(), err)
+		}
+	}
 	var err error
 	s.journalRecs, err = parseJournal(touchBuf, s.journalRecs[:0])
 	if err != nil {

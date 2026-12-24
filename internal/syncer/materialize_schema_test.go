@@ -166,3 +166,45 @@ func mustColID(t *testing.T, tab *catalog.Table, name string) crdt.ColumnID {
 	}
 	return c.ID
 }
+
+// Another process creates a table and inserts into it before the broker's
+// next catch-up tick reloads the shared catalog.
+func TestRecordNewerThanCatalog(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	app := openTestConn(t, filepath.Join(dir, "app.db"), `CREATE TABLE a (id INT PRIMARY KEY NOT NULL)`)
+	sc, err := metadata.Open(filepath.Join(dir, "syzy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	cat, err := catalog.SeedFromSchema(app, sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk := catalog.AllocColumnID()
+	if err := sc.WithTx(func(tx *metadata.Tx) error {
+		return tx.ApplyCatalogOp(crdt.CatalogOp{
+			Kind: crdt.OpCreateTable, TableID: catalog.AllocTableID(), TableName: "b",
+			Columns: []crdt.CatalogColumn{{ID: pk, Name: "id"}},
+			Keys:    []crdt.CatalogKey{{KeyID: metadata.PKKeyID, Members: []crdt.CatalogKeyMember{{ColumnID: pk}}}},
+		}, 1)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.SetSchemaSeq(1); err != nil {
+		t.Fatal(err)
+	}
+
+	refreshes := 0
+	sink := &MetaSink{cat: cat}
+	sink.SetRefreshCatalog(func() error { refreshes++; return cat.Reload() })
+	for range 2 {
+		if err := sink.buildRecordEvidence(touchInsert("b", 1, intVal(1)), 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sink.evidence) != 2 || refreshes != 1 {
+		t.Fatalf("got %d rows after %d refreshes, want 2 after 1", len(sink.evidence), refreshes)
+	}
+}

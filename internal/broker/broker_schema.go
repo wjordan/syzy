@@ -835,6 +835,18 @@ func (b *Broker) reloadCatalogAt(wantSeq uint64) error {
 	return nil
 }
 
+// RefreshCatalog loads schema changes that another process committed to the
+// metadata since the last catch-up tick.
+func (b *Broker) RefreshCatalog() error {
+	b.applyMu.Lock()
+	defer b.applyMu.Unlock()
+	seq, _, err := b.cfg.Meta.GetSchemaSeq()
+	if err != nil {
+		return err
+	}
+	return b.maybeReloadCatalog(seq)
+}
+
 // maybeReloadCatalog rebuilds the in-memory catalog from the metadata
 // when the broker's last reload lags wantSeq. Idempotent at the catalog
 // layer (Reload reads metadata tables, snapshot is value-equal on no-op

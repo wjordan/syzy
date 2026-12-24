@@ -110,6 +110,11 @@ func (n *Node) scanSecondaries(parent context.Context, appPath string, log *slog
 		}
 		sd.Sink.OnRecords(n.publishRecords)
 		sd.Sink.SetReassert(n.reassertFn(log))
+		if n.broker != nil {
+			sd.Sink.SetRefreshCatalog(n.broker.RefreshCatalog)
+		} else {
+			sd.Sink.SetRefreshCatalog(n.catalog.Reload)
+		}
 		// Seal extension-claimed origins to objects/origins/ alongside
 		// gossip. Without this, cross-process writes (loadable extension
 		// in a separate sqlite3 process) have no logical-replication

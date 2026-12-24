@@ -88,6 +88,11 @@ type MetaSink struct {
 	reassertMu sync.RWMutex
 	reassert   func(records []crdt.Record, stamp crdt.Stamp) error
 
+	// refreshCatalog brings cat up to the metadata's schema. Needed when
+	// another process writes the journal: its DDL reaches cat only on the
+	// broker's next catch-up tick, after the writes that follow it.
+	refreshCatalog func() error
+
 	// Scratch buffers, reused across Apply calls. Each is reset to len 0
 	// at the top of Apply; capacity grows monotonically to the largest
 	// batch size ever seen.
@@ -193,6 +198,10 @@ func (s *MetaSink) SetReassert(fn func(records []crdt.Record, stamp crdt.Stamp) 
 	s.reassert = fn
 	s.reassertMu.Unlock()
 }
+
+// SetRefreshCatalog wires broker.RefreshCatalog into the drain. Must be
+// set before the drainer goroutine starts.
+func (s *MetaSink) SetRefreshCatalog(fn func() error) { s.refreshCatalog = fn }
 
 // LastDrainedOffset implements DrainSink. Resumes from the snapshot
 // marker for THIS sink's origin; records past the last snapshot get
