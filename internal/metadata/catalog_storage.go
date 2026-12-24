@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
@@ -673,6 +674,8 @@ type CatalogSnapshot struct {
 	Tables  []TableEntry
 	Columns []ColumnEntry
 	Keys    []KeyEntry
+	// SchemaSeq is the schema position the rows above describe.
+	SchemaSeq uint64
 }
 
 // LoadCatalogSnapshot reads the entire DDL catalog into memory. Used by
@@ -682,6 +685,22 @@ func (s *Store) LoadCatalogSnapshot() (*CatalogSnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	snap := &CatalogSnapshot{}
+
+	// One read transaction: another process may commit DDL between reads.
+	if err := s.conn.Exec("SAVEPOINT catalog_snapshot"); err != nil {
+		return nil, err
+	}
+	defer s.conn.Exec("RELEASE catalog_snapshot")
+	seq, ok, err := getMeta(s.stmts.getMeta, keySchemaSeq)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		if len(seq) != 8 {
+			return nil, fmt.Errorf("metadata: schema_seq wrong width: got %d, want 8", len(seq))
+		}
+		snap.SchemaSeq = binary.BigEndian.Uint64(seq)
+	}
 
 	tablesStmt, _, err := s.conn.Prepare(listTablesSQL)
 	if err != nil {

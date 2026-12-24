@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -99,9 +100,7 @@ func (s *MetaSink) buildRecordEvidence(touchBuf []byte, epoch uint64) error {
 	// new column's values. The writer commits its DDL before the record.
 	if s.refreshCatalog != nil && epoch > s.cat.SchemaSeq()+1 {
 		if err := s.refreshCatalog(); epoch > s.cat.SchemaSeq()+1 {
-			// Keep draining: stopping would strand every later write too.
-			syzylog.Printf("syncer: ERROR: record needs schema_seq %d but the catalog is at %d; new tables or columns may not replicate (refresh: %v)",
-				epoch-1, s.cat.SchemaSeq(), err)
+			return fmt.Errorf("%w: record needs schema_seq %d, catalog is at %d (refresh: %v)", errCatalogBehind, epoch-1, s.cat.SchemaSeq(), err)
 		}
 	}
 	var err error
@@ -422,8 +421,10 @@ func coalesceIntentRanges(in []intentRange) []intentRange {
 
 var errRowGone = errors.New("row no longer exists")
 
-// readRowPK queries (pk_cols...) from tab WHERE rowid = ? and encodes
-// the result into a canonical PKBlob.
+// errCatalogBehind means a batch cannot be decoded yet. Nothing was applied.
+var errCatalogBehind = errors.New("catalog behind journal")
+
+// readRowPK reads the primary key of the row at rowid as a canonical PKBlob.
 func readRowPK(c *sqlitebridge.Conn, tab *catalog.Table, rowid int64) (crdt.PKBlob, error) {
 	if len(tab.PK) == 0 {
 		return nil, fmt.Errorf("table %q has no primary key", tab.Name)
@@ -432,8 +433,16 @@ func readRowPK(c *sqlitebridge.Conn, tab *catalog.Table, rowid int64) (crdt.PKBl
 	for i, p := range tab.PK {
 		colNames[i] = sqlitebridge.QuoteIdent(p.Name)
 	}
-	sql := fmt.Sprintf(`SELECT %s FROM %s WHERE rowid = ?`,
-		strings.Join(colNames, ", "), sqlitebridge.QuoteIdent(tab.Name))
+	// A declared column hides the rowid alias of the same name.
+	alias := "rowid"
+	for _, name := range []string{"rowid", "_rowid_", "oid"} {
+		if !slices.ContainsFunc(tab.Columns, func(c catalog.Column) bool { return strings.EqualFold(c.Name, name) }) {
+			alias = name
+			break
+		}
+	}
+	sql := fmt.Sprintf(`SELECT %s FROM %s WHERE %s = ?`,
+		strings.Join(colNames, ", "), sqlitebridge.QuoteIdent(tab.Name), alias)
 	stmt, _, err := c.Prepare(sql)
 	if err != nil {
 		return nil, err

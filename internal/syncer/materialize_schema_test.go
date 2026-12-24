@@ -3,6 +3,7 @@ package syncer
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -198,6 +199,10 @@ func TestRecordNewerThanCatalog(t *testing.T) {
 
 	refreshes := 0
 	sink := &MetaSink{cat: cat}
+	sink.SetRefreshCatalog(func() error { return nil })
+	if err := sink.buildRecordEvidence(touchInsert("b", 1, intVal(1)), 2); !errors.Is(err, errCatalogBehind) {
+		t.Fatalf("got %v, want errCatalogBehind", err)
+	}
 	sink.SetRefreshCatalog(func() error { refreshes++; return cat.Reload() })
 	for range 2 {
 		if err := sink.buildRecordEvidence(touchInsert("b", 1, intVal(1)), 2); err != nil {

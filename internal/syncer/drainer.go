@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/wjordan/syzy/internal/journal"
+	"github.com/wjordan/syzy/internal/syzylog"
 )
 
 // DrainSink is the integration point between the deferred-drain
@@ -173,6 +174,14 @@ func (d *Drainer) Run(ctx context.Context) error {
 			continue
 		}
 		newOff, err := d.sink.Apply(batch)
+		if errors.Is(err, errCatalogBehind) {
+			syzylog.Printf("syncer: waiting to replicate: %v", err)
+			select {
+			case <-ctx.Done():
+			case <-time.After(500 * time.Millisecond):
+			}
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("drainer: apply: %w", err)
 		}

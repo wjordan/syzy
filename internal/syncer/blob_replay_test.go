@@ -59,3 +59,26 @@ func TestBlobIntentAfterRowDeleted(t *testing.T) {
 		t.Fatalf("the delete must still replicate: %+v, %v", s.evidence, err)
 	}
 }
+
+func TestReadRowPKWithRowidColumn(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	app := openTestConn(t, filepath.Join(dir, "app.db"),
+		`CREATE TABLE b(k TEXT PRIMARY KEY NOT NULL, rowid INT, data BLOB)`)
+	sc, err := metadata.Open(filepath.Join(dir, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	cat, err := catalog.SeedFromSchema(app, sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Exec("INSERT INTO b VALUES('a', 99, x'00')"); err != nil {
+		t.Fatal(err)
+	}
+	tab, _ := cat.Table("b")
+	if _, err := readRowPK(app, tab, 1); err != nil {
+		t.Fatal(err)
+	}
+}

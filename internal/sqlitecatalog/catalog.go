@@ -335,17 +335,11 @@ func (c *Catalog) Reload() error {
 			}
 		}
 	}
-	seq := uint64(0)
-	if v, ok, err := c.sc.GetSchemaSeq(); err != nil {
-		return fmt.Errorf("catalog: read schema_seq: %w", err)
-	} else if ok {
-		seq = v
-	}
 	c.mu.Lock()
 	c.byName = byName
 	c.byID = byID
 	c.hasCoordinated = hasCoordinated
-	c.schemaSeq.Store(seq)
+	c.schemaSeq.Store(snap.SchemaSeq)
 	c.mu.Unlock()
 	return nil
 }
