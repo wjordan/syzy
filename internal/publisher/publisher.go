@@ -1291,9 +1291,9 @@ func (p *Publisher) allocBaselineTXID() uint64 {
 }
 
 // seedTXIDCounters primes the in-memory app and metadata TXID counters
-// from the bucket's actual L0/L1/baseline tip. Called after lease
-// claim/takeover so the next allocation produces a TXID strictly greater
-// than anything already shipped — even if a prior publisher crashed
+// from the bucket's listed L0/L1/baseline tip plus claimTXIDGap. Called
+// after lease claim/takeover so the next allocation produces a TXID strictly
+// greater than anything already shipped — even if a prior publisher crashed
 // without persisting any state.
 func (p *Publisher) seedTXIDCounters(ctx context.Context) error {
 	head, _, err := objstore.LoadHEAD(ctx, p.cfg.Backend)
@@ -1313,8 +1313,17 @@ func (p *Publisher) seedTXIDCounters(ctx context.Context) error {
 	if err := seedFromBucket(ctx, p.cfg.Backend, objstore.MetadataPrefix, metaBaseline, &p.metaTXIDCounter); err != nil {
 		return fmt.Errorf("seed meta TXID: %w", err)
 	}
+	p.lastBucketTXID.Add(claimTXIDGap)
+	p.metaTXIDCounter.Add(claimTXIDGap)
 	return nil
 }
+
+// claimTXIDGap is how far above the listed tip a claim starts numbering. A
+// replicated bucket's listing can miss a predecessor's newest files for many
+// minutes; reusing their TXIDs collides with them, and files left above the
+// claim's baseline would be replayed over it on restore. TXIDs below a
+// baseline need not be contiguous, so the gap costs nothing.
+const claimTXIDGap = 1 << 30
 
 // seedFromBucket raises counter to the active baseline and any immutable object
 // after it. Retained history below the baseline cannot affect the next TXID and

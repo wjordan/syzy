@@ -3,6 +3,7 @@ package publisher
 import (
 	"bytes"
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -225,7 +226,25 @@ func TestMaybeRebaseline_ChainObjectsMatchesRestoreSelection(t *testing.T) {
 	}
 }
 
-func TestSeedTXIDCountersStartsAfterActiveBaselines(t *testing.T) {
+// staleListBucket lists objects as of a moment when nothing above maxTXID
+// was visible yet. Reads and writes by key stay current.
+type staleListBucket struct {
+	objectstore.Bucket
+	maxTXID uint64
+}
+
+func (b staleListBucket) List(ctx context.Context, prefix, startAfter string) ([]objectstore.ObjectInfo, error) {
+	page, err := b.Bucket.List(ctx, prefix, startAfter)
+	return slices.DeleteFunc(page, func(o objectstore.ObjectInfo) bool {
+		_, hi, ok := objstore.ParseLTXKey(o.Key)
+		return ok && hi > b.maxTXID
+	}), err
+}
+
+// A predecessor's newest files may be missing from the listing a new claim
+// seeds from. The claim's baseline must still land above them, or its next
+// file collides with theirs and a restore replays them over the baseline.
+func TestClaimBaselineLandsAboveUnlistedFiles(t *testing.T) {
 	be, err := objectstore.OpenFS(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -238,7 +257,7 @@ func TestSeedTXIDCountersStartsAfterActiveBaselines(t *testing.T) {
 		tip      uint64
 	}{
 		{prefix: objstore.DBPrefix, baseline: 100, tip: 103},
-		{prefix: objstore.MetadataPrefix, baseline: 200, tip: 204},
+		{prefix: objstore.MetadataPrefix, baseline: 200, tip: 240},
 	} {
 		if _, err := objstore.PublishLTX(ctx, be, tc.prefix, objstore.L0Level, 1, 1, rebTinyLTX(t, 1)); err != nil {
 			t.Fatal(err)
@@ -257,15 +276,12 @@ func TestSeedTXIDCountersStartsAfterActiveBaselines(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	p := &Publisher{cfg: Config{Backend: be}}
+	p := &Publisher{cfg: Config{Backend: staleListBucket{be, 202}}}
 	if err := p.seedTXIDCounters(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := p.lastBucketTXID.Load(); got != 103 {
-		t.Fatalf("app TXID = %d, want 103", got)
-	}
-	if got := p.metaTXIDCounter.Load(); got != 204 {
-		t.Fatalf("metadata TXID = %d, want 204", got)
+	if got := p.allocBaselineTXID(); got <= 240 {
+		t.Fatalf("baseline TXID = %d, want above the unlisted 240", got)
 	}
 }
 
