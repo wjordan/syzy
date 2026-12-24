@@ -6,6 +6,8 @@
 //                                           connection (multi-statement OK)
 //   ext-rewrite-client <db> loop  <sql>   sqlite3_prepare_v2 + pzTail loop
 //   ext-rewrite-client <db> query <sql>   prepare one statement, print col 0 rows
+//   ext-rewrite-client <db> reopen <sql>  open, close, sqlite3_shutdown, reopen,
+//                                         then exec <sql>
 //   ext-rewrite-client <db> lazycheck <engine> unloaded|loaded
 //       open <db>, run DDL through exec + prepare, then assert the lazy
 //       shim's Go-runtime laziness: unloaded = engine unmapped, exactly
@@ -114,12 +116,19 @@ static int die(sqlite3 *db, const char *what) {
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: %s <db> exec|loop|query <sql>...\n", argv[0]);
+        fprintf(stderr, "usage: %s <db> exec|loop|query|reopen <sql>...\n", argv[0]);
         return 2;
     }
     const char *mode = argv[2], *sql = argv[3];
     sqlite3 *db = NULL;
     if (sqlite3_open(argv[1], &db) != SQLITE_OK) return die(db, "open");
+    if (strcmp(mode, "reopen") == 0) {
+        // Recent sqlite3 CLIs probe an existing file this way.
+        sqlite3_close(db);
+        sqlite3_shutdown();
+        if (sqlite3_open(argv[1], &db) != SQLITE_OK) return die(db, "reopen");
+        mode = "exec";
+    }
 
     if (strcmp(mode, "exec") == 0) {
         for (int a = 3; a < argc; a++) {

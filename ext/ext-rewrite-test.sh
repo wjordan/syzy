@@ -103,6 +103,11 @@ CREATE TABLE doomed (id INTEGER PRIMARY KEY);
 ROLLBACK;" || fail "rollback txn errored"
 [ -z "$(sqlite3 "$DB" "SELECT sql FROM sqlite_master WHERE name='doomed'")" ] || fail "rolled-back table exists"
 
+echo "--- 4c: open after sqlite3_shutdown still attaches"
+"$WORK/client" "$DB" reopen "CREATE TABLE r (id INTEGER PRIMARY KEY); INSERT INTO r DEFAULT VALUES;" || fail "reopen after shutdown"
+s="$(sqlite3 "$DB" "SELECT sql FROM sqlite_master WHERE name='r'")"
+grep -q "gen_id('r')" <<<"$s" || fail "table r not rewritten after shutdown: $s"
+
 echo "--- 5: unrelated DB untouched"
 OTHER="$WORK/other.db"
 sqlite3 "$OTHER" "CREATE TABLE plain (id INTEGER PRIMARY KEY)"

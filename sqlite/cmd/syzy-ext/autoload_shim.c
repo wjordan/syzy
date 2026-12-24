@@ -229,6 +229,7 @@ static int sx_no_prep(sqlite3_stmt **ppStmt, const char *name) {
 // syzy_sqlite.h's macros would expand them to sqlite3_api->open*
 // dispatches, so strip just those mappings here.
 #undef sqlite3_initialize
+#undef sqlite3_shutdown
 #undef sqlite3_open
 #undef sqlite3_open_v2
 #undef sqlite3_open16
@@ -310,6 +311,17 @@ int sqlite3_initialize(void) {
     int rc = real_init();
     if (rc == 0) sx_try_register();
     sx_in_shim = 0;
+    return rc;
+}
+
+// sqlite3_shutdown drops every auto-extension, so the next open must
+// register again. Recent sqlite3 CLIs probe their database file this way.
+int sqlite3_shutdown(void) {
+    typedef int (*xShutdown)(void);
+    xShutdown real_shutdown = (xShutdown)sx_real("sqlite3_shutdown");
+    if (real_shutdown == NULL) return sx_no_real("sqlite3_shutdown");
+    int rc = real_shutdown();
+    __atomic_store_n(&sx_autoload_registered, 0, __ATOMIC_RELEASE);
     return rc;
 }
 
